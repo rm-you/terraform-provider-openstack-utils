@@ -10,12 +10,11 @@ import (
 	"slices"
 
 	"github.com/gophercloud/gophercloud/v2"
+	gophercloudauth "github.com/gophercloud/gophercloud/v2/auth"
+	"github.com/gophercloud/gophercloud/v2/auth/tokencache"
 	"github.com/gophercloud/gophercloud/v2/openstack"
-	tokens2 "github.com/gophercloud/gophercloud/v2/openstack/identity/v2/tokens"
-	tokens3 "github.com/gophercloud/gophercloud/v2/openstack/identity/v3/tokens"
 	"github.com/gophercloud/gophercloud/v2/openstack/objectstorage/v1/swauth"
 	osClient "github.com/gophercloud/utils/v2/client"
-	"github.com/gophercloud/utils/v2/openstack/clientconfig"
 	"github.com/terraform-provider-openstack/utils/v2/mutexkv"
 )
 
@@ -51,10 +50,31 @@ type Config struct {
 	DisableNoCacheHeader        bool
 	Context                     context.Context
 
-	DelayedAuth   bool
-	AllowReauth   bool
-	OsClient      *gophercloud.ProviderClient
-	AuthOpts      *gophercloud.AuthOptions
+	// AuthType is the authentication plugin, as auth_type in clouds.yaml
+	// (for example "v3websso"). It is used when Cloud is empty; a clouds.yaml
+	// entry names its own. When neither names one, the credentials decide.
+	AuthType string
+	// IdentityProvider and Protocol are the federation settings of the
+	// federated authentication plugins. They are used when Cloud is empty.
+	IdentityProvider string
+	Protocol         string
+	// SystemScope requests a system-scoped token. It is used when Cloud is
+	// empty.
+	SystemScope bool
+	// TokenCache stores the unscoped token of a browser (v3websso) login, so
+	// that later runs do not open the browser again until it expires. No
+	// token is stored when it is nil.
+	TokenCache tokencache.Cache
+	// TokenCacheNamespace tells apart the browser logins that share a token
+	// cache. It defaults to the cloud name.
+	TokenCacheNamespace string
+
+	DelayedAuth bool
+	AllowReauth bool
+	OsClient    *gophercloud.ProviderClient
+	// AuthOpts is what the provider authenticates with. LoadAndValidate
+	// sets it.
+	AuthOpts      gophercloudauth.Authenticator
 	authenticated bool
 	authFailed    error
 	swClient      *gophercloud.ServiceClient
@@ -100,98 +120,60 @@ func (c *Config) LoadAndValidate(ctx context.Context) error {
 		return fmt.Errorf("max_retries should be a positive value")
 	}
 
-	clientOpts := new(clientconfig.ClientOpts)
-
-	// If a cloud entry was given, base AuthOptions on a clouds.yaml file.
-	if c.Cloud != "" {
-		clientOpts.Cloud = c.Cloud
-
-		// Passing region allows GetCloudFromYAML to apply per-region overrides
-		clientOpts.RegionName = c.Region
-
-		cloud, err := clientconfig.GetCloudFromYAML(clientOpts)
-		if err != nil {
-			return err
-		}
-
-		if c.Region == "" && cloud.RegionName != "" {
-			c.Region = cloud.RegionName
-		}
-
-		if c.CACertFile == "" && cloud.CACertFile != "" {
-			c.CACertFile = cloud.CACertFile
-		}
-
-		if c.ClientCertFile == "" && cloud.ClientCertFile != "" {
-			c.ClientCertFile = cloud.ClientCertFile
-		}
-
-		if c.ClientKeyFile == "" && cloud.ClientKeyFile != "" {
-			c.ClientKeyFile = cloud.ClientKeyFile
-		}
-
-		if c.Insecure == nil && cloud.Verify != nil {
-			v := (!*cloud.Verify)
-			c.Insecure = &v
-		}
-
-		if c.IdentityEndpoint == "" && cloud.AuthInfo != nil && cloud.AuthInfo.AuthURL != "" {
-			c.IdentityEndpoint = cloud.AuthInfo.AuthURL
-		}
-	} else {
-		authInfo := &clientconfig.AuthInfo{
-			AuthURL:                     c.IdentityEndpoint,
-			DefaultDomain:               c.DefaultDomain,
-			DomainID:                    c.DomainID,
-			DomainName:                  c.DomainName,
-			Password:                    c.Password,
-			ProjectDomainID:             c.ProjectDomainID,
-			ProjectDomainName:           c.ProjectDomainName,
-			ProjectID:                   c.TenantID,
-			ProjectName:                 c.TenantName,
-			Token:                       c.Token,
-			UserDomainID:                c.UserDomainID,
-			UserDomainName:              c.UserDomainName,
-			Username:                    c.Username,
-			UserID:                      c.UserID,
-			ApplicationCredentialID:     c.ApplicationCredentialID,
-			ApplicationCredentialName:   c.ApplicationCredentialName,
-			ApplicationCredentialSecret: c.ApplicationCredentialSecret,
-		}
-
-		// Define System Scope if enabled
-		if c.AuthOpts.Scope.System {
-			authInfo.SystemScope = "true"
-		}
-
-		clientOpts.AuthInfo = authInfo
-	}
-
-	ao, err := clientconfig.AuthOptions(clientOpts)
+	cloud, err := c.loadCloud()
 	if err != nil {
 		return err
 	}
 
-	// if AuthOptions didnt resolve an endpoint but clouds.yaml had one
-	if ao.IdentityEndpoint == "" && c.IdentityEndpoint != "" {
-		ao.IdentityEndpoint = c.IdentityEndpoint
+	cloud = compatibleCloud(cloud)
+
+	if c.IdentityEndpoint == "" {
+		c.IdentityEndpoint = authString(cloud.Auth, "auth_url")
+	}
+
+	config, err := PrepareTLSConfig(c.CACertFile, c.ClientCertFile, c.ClientKeyFile, c.Insecure)
+	if err != nil {
+		return err
 	}
 
 	log.Printf("[DEBUG] OpenStack allowReauth: %t", c.AllowReauth)
-	ao.AllowReauth = c.AllowReauth
 
-	client, err := openstack.NewClient(ao.IdentityEndpoint)
+	// The generic password and token types discover the Identity API version
+	// while the auth options are built, so they need the TLS settings before
+	// the provider client exists.
+	authOpts := []gophercloudauth.CloudOption{
+		gophercloudauth.WithTLSConfig(config),
+		gophercloudauth.WithAllowReauth(c.AllowReauth),
+	}
+
+	if c.TokenCache != nil && isWebSSO(cloud) {
+		namespace := c.TokenCacheNamespace
+		if namespace == "" {
+			namespace = cloud.Name
+		}
+
+		if namespace == "" {
+			namespace = defaultTokenCacheNamespace
+		}
+
+		authOpts = append(authOpts,
+			gophercloudauth.WithTokenCache(c.TokenCache),
+			gophercloudauth.WithTokenCacheNamespace(namespace),
+		)
+	}
+
+	ao, err := cloud.ToAuthOptions(authOpts...)
+	if err != nil {
+		return err
+	}
+
+	client, err := openstack.NewClient(ao.GetAuthURL())
 	if err != nil {
 		return err
 	}
 
 	// Set UserAgent
 	client.UserAgent.Prepend(terraformUserAgent(c.TerraformVersion, c.SDKVersion))
-
-	config, err := PrepareTLSConfig(c.CACertFile, c.ClientCertFile, c.ClientKeyFile, c.Insecure)
-	if err != nil {
-		return err
-	}
 
 	c.EnableLogger = enableLogging(c.EnableLogger)
 	var logger osClient.Logger
@@ -205,6 +187,7 @@ func (c *Config) LoadAndValidate(ctx context.Context) error {
 			Rt:         transport,
 			MaxRetries: c.MaxRetries,
 			Logger:     logger,
+			FormatJSON: formatJSON,
 		},
 	}
 
@@ -221,7 +204,7 @@ func (c *Config) LoadAndValidate(ctx context.Context) error {
 	}
 
 	if !c.DelayedAuth && !c.Swauth {
-		err = openstack.Authenticate(ctx, client, *ao)
+		err = openstack.Authenticate(ctx, client, ao)
 		if err != nil {
 			return err
 		}
@@ -246,7 +229,7 @@ func (c *Config) Authenticate(ctx context.Context) error {
 	}
 
 	if !c.authenticated {
-		if err := openstack.Authenticate(ctx, c.OsClient, *c.AuthOpts); err != nil {
+		if err := openstack.Authenticate(ctx, c.OsClient, c.AuthOpts); err != nil {
 			c.authFailed = err
 			return err
 		}
@@ -287,7 +270,7 @@ func applyDefaults(eo *gophercloud.EndpointOpts, service string) {
 
 // DetermineEndpoint is a helper method to determine if the user wants to
 // override an endpoint returned from the catalog.
-func (c *Config) DetermineEndpoint(client *gophercloud.ServiceClient, eo gophercloud.EndpointOpts, service string) (*gophercloud.ServiceClient, error) {
+func (c *Config) DetermineEndpoint(ctx context.Context, client *gophercloud.ServiceClient, eo gophercloud.EndpointOpts, service string) (*gophercloud.ServiceClient, error) {
 	// override the default gophercloud eo.Type with the desired service type
 	v, ok := c.EndpointOverrides[service]
 	if !ok {
@@ -309,7 +292,7 @@ func (c *Config) DetermineEndpoint(client *gophercloud.ServiceClient, eo gopherc
 
 	// overriden endpoint is a new service type
 	applyDefaults(&eo, val)
-	ep, err := c.OsClient.EndpointLocator(eo)
+	ep, err := c.OsClient.EndpointLocator(ctx, eo)
 	if err != nil {
 		log.Printf("[DEBUG] Cannot set a new OpenStack Endpoint %s alias: %v", val, err)
 		return client, err
@@ -321,80 +304,33 @@ func (c *Config) DetermineEndpoint(client *gophercloud.ServiceClient, eo gopherc
 	return client, nil
 }
 
-func (c *Config) EndpointLocator(eo gophercloud.EndpointOpts) (string, error) {
+// EndpointLocator finds a service endpoint in the catalog of the current
+// token. Unlike Gophercloud's locator, it tries the service type and its
+// aliases in the order of eo.Types(), so that an endpoint override that names
+// an alias selects that catalog entry.
+func (c *Config) EndpointLocator(_ context.Context, eo gophercloud.EndpointOpts) (string, error) {
 	// aliases with the preferred order of service types
 	aliases := eo.Types()
 	log.Printf("[DEBUG] OpenStack Endpoint Locator aliases: %q", aliases)
 
 	switch v := c.OsClient.GetAuthResult().(type) {
-	case (interface {
-		ExtractServiceCatalog() (*tokens3.ServiceCatalog, error)
-	}):
-		catalog, err := v.ExtractServiceCatalog()
-		if err != nil {
-			log.Printf("[DEBUG] Failed to extract service catalog: %v", err)
-			return "", err
-		}
-		return v3EndpointURL(catalog, eo, aliases)
-	case (interface {
-		ExtractServiceCatalog() (*tokens2.ServiceCatalog, error)
-	}):
-		catalog, err := v.ExtractServiceCatalog()
-		if err != nil {
-			log.Printf("[DEBUG] Failed to extract service catalog: %v", err)
-			return "", err
-		}
-		return v2EndpointURL(catalog, eo, aliases)
+	case *gophercloudauth.AuthResult:
+		return endpointURL(v.Catalog, eo, aliases)
+	case gophercloudauth.AuthResult:
+		return endpointURL(v.Catalog, eo, aliases)
 	default:
 		return "", fmt.Errorf("Unsupported authentication result type: %T", v)
 	}
 }
 
-func v2EndpointURL(catalog *tokens2.ServiceCatalog, opts gophercloud.EndpointOpts, aliases []string) (string, error) {
-	// loop over prioritized aliases and find the first matching endpoint
-	for _, alias := range aliases {
-		for _, entry := range catalog.Entries {
-			if alias == entry.Type && (opts.Name == "" || entry.Name == opts.Name) {
-				for _, endpoint := range entry.Endpoints {
-					if opts.Region != "" && endpoint.Region != opts.Region {
-						continue
-					}
-
-					var endpointURL string
-					switch opts.Availability {
-					case gophercloud.AvailabilityPublic:
-						endpointURL = gophercloud.NormalizeURL(endpoint.PublicURL)
-					case gophercloud.AvailabilityInternal:
-						endpointURL = gophercloud.NormalizeURL(endpoint.InternalURL)
-					case gophercloud.AvailabilityAdmin:
-						endpointURL = gophercloud.NormalizeURL(endpoint.AdminURL)
-					default:
-						err := &openstack.ErrInvalidAvailabilityProvided{}
-						err.Argument = "Availability"
-						err.Value = opts.Availability
-						return "", err
-					}
-
-					log.Printf("[DEBUG] OpenStack Endpoint found for %s/%s/%s: %s", entry.Type, entry.Name, opts.Region, endpointURL)
-
-					return endpointURL, nil
-				}
-			}
-		}
-	}
-
-	// Report an error if there were no matching endpoints.
-	err := &gophercloud.ErrEndpointNotFound{}
-	return "", err
-}
-
-func v3EndpointURL(catalog *tokens3.ServiceCatalog, opts gophercloud.EndpointOpts, aliases []string) (string, error) {
+func endpointURL(catalog gophercloudauth.ServiceCatalog, opts gophercloud.EndpointOpts, aliases []string) (string, error) {
 	if opts.Availability != gophercloud.AvailabilityAdmin &&
 		opts.Availability != gophercloud.AvailabilityPublic &&
 		opts.Availability != gophercloud.AvailabilityInternal {
-		err := &openstack.ErrInvalidAvailabilityProvided{}
+		err := gophercloud.ErrInvalidInput{}
 		err.Argument = "Availability"
 		err.Value = opts.Availability
+
 		return "", err
 	}
 
@@ -406,6 +342,7 @@ func v3EndpointURL(catalog *tokens3.ServiceCatalog, opts gophercloud.EndpointOpt
 					if opts.Availability != gophercloud.Availability(endpoint.Interface) {
 						continue
 					}
+
 					if opts.Region != "" && endpoint.Region != opts.Region && endpoint.RegionID != opts.Region {
 						continue
 					}
@@ -420,6 +357,7 @@ func v3EndpointURL(catalog *tokens3.ServiceCatalog, opts gophercloud.EndpointOpt
 
 	// Report an error if there were no matching endpoints.
 	err := &gophercloud.ErrEndpointNotFound{}
+
 	return "", err
 }
 
@@ -439,7 +377,7 @@ func (c *Config) DetermineRegion(region string) string {
 // The following methods assist with the creation of individual Service Clients
 // which interact with the various OpenStack services.
 
-type commonCommonServiceClientInitFunc func(*gophercloud.ProviderClient, gophercloud.EndpointOpts) (*gophercloud.ServiceClient, error)
+type commonCommonServiceClientInitFunc func(context.Context, *gophercloud.ProviderClient, gophercloud.EndpointOpts) (*gophercloud.ServiceClient, error)
 
 func (c *Config) CommonServiceClientInit(ctx context.Context, newClient commonCommonServiceClientInitFunc, region, service string) (*gophercloud.ServiceClient, error) {
 	if err := c.Authenticate(ctx); err != nil {
@@ -448,12 +386,12 @@ func (c *Config) CommonServiceClientInit(ctx context.Context, newClient commonCo
 
 	eo := gophercloud.EndpointOpts{
 		Region:       c.DetermineRegion(region),
-		Availability: clientconfig.GetEndpointType(c.EndpointType),
+		Availability: endpointAvailability(c.EndpointType),
 	}
 	applyDefaults(&eo, service)
-	client, err := newClient(c.OsClient, eo)
+	client, err := newClient(ctx, c.OsClient, eo)
 	if err, ok := err.(*gophercloud.ErrEndpointNotFound); ok && client != nil {
-		client, e := c.DetermineEndpoint(client, eo, service)
+		client, e := c.DetermineEndpoint(ctx, client, eo, service)
 		if e != nil {
 			return client, e
 		}
@@ -466,7 +404,7 @@ func (c *Config) CommonServiceClientInit(ctx context.Context, newClient commonCo
 		return client, err
 	}
 
-	return c.DetermineEndpoint(client, eo, service)
+	return c.DetermineEndpoint(ctx, client, eo, service)
 }
 
 func (c *Config) BlockStorageV1Client(ctx context.Context, region string) (*gophercloud.ServiceClient, error) {
@@ -504,12 +442,12 @@ func (c *Config) MessagingV2Client(ctx context.Context, clientID string, region 
 
 	eo := gophercloud.EndpointOpts{
 		Region:       c.DetermineRegion(region),
-		Availability: clientconfig.GetEndpointType(c.EndpointType),
+		Availability: endpointAvailability(c.EndpointType),
 	}
 	applyDefaults(&eo, "messaging")
-	client, err := openstack.NewMessagingV2(c.OsClient, clientID, eo)
+	client, err := openstack.NewMessagingV2(ctx, c.OsClient, clientID, eo)
 	if err, ok := err.(*gophercloud.ErrEndpointNotFound); ok && client != nil {
-		client, e := c.DetermineEndpoint(client, eo, "messaging")
+		client, e := c.DetermineEndpoint(ctx, client, eo, "messaging")
 		if e != nil {
 			return client, e
 		}
@@ -522,7 +460,7 @@ func (c *Config) MessagingV2Client(ctx context.Context, clientID string, region 
 		return client, err
 	}
 
-	return c.DetermineEndpoint(client, eo, "messaging")
+	return c.DetermineEndpoint(ctx, client, eo, "messaging")
 }
 
 func (c *Config) NetworkingV2Client(ctx context.Context, region string) (*gophercloud.ServiceClient, error) {
@@ -609,4 +547,18 @@ func enableLogging(enable bool) bool {
 	}
 
 	return false
+}
+
+// endpointAvailability returns the catalog interface that an endpoint_type
+// setting selects. Anything but the internal and admin interfaces is the
+// public one.
+func endpointAvailability(endpointType string) gophercloud.Availability {
+	switch endpointType {
+	case "internal", "internalURL":
+		return gophercloud.AvailabilityInternal
+	case "admin", "adminURL":
+		return gophercloud.AvailabilityAdmin
+	}
+
+	return gophercloud.AvailabilityPublic
 }
